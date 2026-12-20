@@ -128,6 +128,7 @@ WEATHER_LON = APP_CFG["longitude"]
 
 # Caches
 CARS_CACHE = {"data": [], "timestamp": 0}
+VEHICLE_IDS_CACHE = []  # Cache für [{id, label, vin}] um unnötige /vehicles-Calls zu sparen
 CACHE_TTL_SECONDS = 300  # Opel-Cloud Abfrageintervall: alle 5 Minuten
 
 WEATHER_CACHE = {"text": "", "timestamp": 0}
@@ -167,7 +168,16 @@ def telegram_api(method, payload=None, timeout=10):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
-    except Exception:
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", errors="ignore")[:200]
+        except Exception:
+            body = ""
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Telegram HTTP {e.code} ({method}): {body}")
+        return None
+    except Exception as e:
+        if method != "getUpdates":
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Telegram-Fehler ({method}): {e}")
         return None
 
 def send_telegram(text, reply_markup=None):
@@ -306,33 +316,170 @@ def get_wallbox_telemetry():
                 data["reg57"] = getattr(get_wallbox_telemetry, "_last_reg57", None)
     return data
 
+def _to_signed16(val):
+    return val - 65536 if val > 32767 else val
+
+def _deye_temp(raw):
+    return round((raw - 1000) * 0.1, 1) if raw >= 1000 else round(raw * 0.1 - 100, 1)
+
+def get_deye_details():
+    """Liest ausführliche Live-Daten vom Deye SUN-12K (alle 4 Registerblöcke)."""
+    if not HAS_SOLARMAN:
+        return {"online": False, "error": "pysolarmanv5 nicht installiert"}
+
+    status_map = {
+        0: "Standby",
+        1: "Self-Test",
+        2: "Normal (Hybrid)",
+        3: "Alarm",
+        4: "Störung (Fault)"
+    }
+
+    for attempt in range(2):
+        client = None
+        try:
+            client = PySolarmanV5(INV_HOST, INV_SERIAL, port=8899, mb_slave_id=1, timeout=4.0, verbose=False)
+            b1 = client.read_holding_registers(500, 42)  # Status, Tageszähler, DC/AC-Temp (500..541)
+            b2 = client.read_holding_registers(586, 27)  # Batterie & Netz (586..612)
+            b3 = client.read_holding_registers(625, 29)  # Wechselrichter & Hauslast (625..653)
+            b4 = client.read_holding_registers(672, 8)   # PV-Strings (672..679)
+            client.disconnect()
+            client = None
+
+            freq_raw = b2[22] if len(b2) > 22 and b2[22] > 0 else (b2[23] if len(b2) > 23 else 5000)
+            if freq_raw > 10000:
+                freq_raw = 5000 + _to_signed16(freq_raw)
+            grid_freq = round(freq_raw * 0.01, 2) if freq_raw > 1000 else round(freq_raw * 0.1, 2)
+
+            pv1_v = round(b4[4] * 0.1, 1)
+            pv1_a = round(b4[5] * 0.1, 1)
+            pv1_w = b4[0] if b4[0] > 0 else round(pv1_v * pv1_a)
+            pv2_v = round(b4[6] * 0.1, 1)
+            pv2_a = round(b4[7] * 0.1, 1)
+            pv2_w = b4[1] if b4[1] > 0 else round(pv2_v * pv2_a)
+            pv3_w = b4[2]
+            pv4_w = b4[3]
+            pv_total_w = int(round(pv1_w + pv2_w + pv3_w + pv4_w))
+
+            return {
+                "online": True,
+                "status_code": b1[0],
+                "status_text": status_map.get(b1[0], f"Status {b1[0]}"),
+                "bat_charge_today_kwh": round(b1[14] * 0.1, 1),   # 514
+                "bat_dischg_today_kwh": round(b1[15] * 0.1, 1),   # 515
+                "grid_buy_today_kwh": round(b1[20] * 0.1, 1),     # 520
+                "grid_sell_today_kwh": round(b1[21] * 0.1, 1),    # 521
+                "load_today_kwh": round(b1[26] * 0.1, 1),         # 526
+                "pv_today_kwh": round(b1[29] * 0.1, 1),           # 529
+                "temp_dc_c": _deye_temp(b1[40]),                  # 540
+                "temp_ac_c": _deye_temp(b1[41]),                  # 541
+                "temp_bat_c": _deye_temp(b2[0]),                  # 586
+                "bat_voltage_v": round(b2[1] * 0.01, 2),          # 587
+                "bat_soc": b2[2],                                 # 588
+                "bat_power_w": _to_signed16(b2[3]),               # 589 (+ lädt, - entlädt)
+                "bat_current_a": round(_to_signed16(b2[4]) * 0.02, 2),  # 590
+                "grid_v_l1": round(b2[12] * 0.1, 1),              # 598
+                "grid_v_l2": round(b2[13] * 0.1, 1),              # 599
+                "grid_v_l3": round(b2[14] * 0.1, 1),              # 600
+                "grid_w_l1": _to_signed16(b2[18]),                # 604
+                "grid_w_l2": _to_signed16(b2[19]),                # 605
+                "grid_w_l3": _to_signed16(b2[20]),                # 606
+                "grid_w_total": _to_signed16(b2[21]),             # 607 (+ Bezug, - Einspeisung)
+                "grid_freq_hz": grid_freq,                        # 608/609
+                "inv_w_l1": _to_signed16(b3[8]),                  # 633
+                "inv_w_l2": _to_signed16(b3[9]),                  # 634
+                "inv_w_l3": _to_signed16(b3[10]),                 # 635
+                "inv_w_total": _to_signed16(b3[11]),              # 636
+                "load_w_l1": _to_signed16(b3[25]),                # 650
+                "load_w_l2": _to_signed16(b3[26]),                # 651
+                "load_w_l3": _to_signed16(b3[27]),                # 652
+                "load_w_total": _to_signed16(b3[28]),             # 653
+                "pv_total_w": pv_total_w,
+                "pv1_w": int(round(pv1_w)), "pv1_v": pv1_v, "pv1_a": pv1_a,
+                "pv2_w": int(round(pv2_w)), "pv2_v": pv2_v, "pv2_a": pv2_a,
+                "pv3_w": int(round(pv3_w)), "pv4_w": int(round(pv4_w)),
+            }
+        except Exception as e:
+            if client:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+            if attempt == 0:
+                time.sleep(0.5)
+            else:
+                return {"online": False, "error": str(e)}
+
+    return {"online": False, "error": "Unbekannter Fehler"}
+
 def get_corsa_status(force_refresh=False):
-    """Liest Fahrzeugdaten beider Corsa-e ab (mit 90s In-Memory-Cache)."""
-    global CARS_CACHE
+    """Liest Fahrzeugdaten beider Corsa-e ab (mit ID-Cache und einzelnem Fehler-Handling)."""
+    global CARS_CACHE, VEHICLE_IDS_CACHE
     now = time.time()
     if not force_refresh and CARS_CACHE["data"] and (now - CARS_CACHE["timestamp"]) < CACHE_TTL_SECONDS:
         return CARS_CACHE["data"]
 
-    res = []
     if not HAS_CORSA:
         return CARS_CACHE["data"]
 
     try:
         token = corsa_status.get_valid_token()
-        vehicles = corsa_status.fetch_vehicles(token)
-        if not vehicles:
+        if not token:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Corsa: Kein gültiges Token verfügbar.")
             return CARS_CACHE["data"]
+    except Exception as e:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Corsa Token-Fehler: {e}")
+        return CARS_CACHE["data"]
 
-        for idx, v in enumerate(vehicles, 1):
-            v_id = v.get("id")
-            label = v.get("label") or f"Corsa #{idx}"
+    if not VEHICLE_IDS_CACHE:
+        try:
+            vehicles = corsa_status.fetch_vehicles(token)
+            if vehicles is None:
+                # Einmalig nach 401 neu laden/aktualisieren
+                tok_data = corsa_status.load_tokens()
+                if tok_data and tok_data.get("refresh_token"):
+                    tok_data = corsa_status.refresh_access_token(tok_data["refresh_token"])
+                    token = tok_data["access_token"]
+                    vehicles = corsa_status.fetch_vehicles(token)
+            if vehicles:
+                VEHICLE_IDS_CACHE = [
+                    {
+                        "id": v.get("id"),
+                        "label": v.get("label") or f"Corsa #{idx}",
+                        "vin": v.get("vin", "Unbekannt")
+                    }
+                    for idx, v in enumerate(vehicles, 1)
+                ]
+        except Exception as e:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Corsa /vehicles Fehler: {e}")
+
+    if not VEHICLE_IDS_CACHE:
+        return CARS_CACHE["data"]
+
+    prev_by_id = {c["id"]: c for c in CARS_CACHE["data"]}
+    res = []
+    any_fresh = False
+
+    for v in VEHICLE_IDS_CACHE:
+        v_id = v["id"]
+        label = v["label"]
+        vin = v["vin"]
+        try:
             st = corsa_status.fetch_vehicle_status(v_id, token)
+            if not st:
+                raise RuntimeError("Leere Antwort (evtl. 401)")
             soc = None
             autonomy = None
+            plugged = False
             charging_st = "Unbekannt"
             rate = 0
+            mode = None
             remaining_time = None
+            cap_kwh = None
+            res_kwh = None
+            health_res = None
             updated_at = st.get("updatedAt", "")
+
             for e in st.get("energy", []):
                 if e.get("type", "").lower() in ["electric", "battery"]:
                     soc = e.get("level")
@@ -341,25 +488,61 @@ def get_corsa_status(force_refresh=False):
                     plugged = ch.get("plugged", False)
                     charging_st = ch.get("status", "")
                     rate = ch.get("chargingRate", 0)
+                    mode = ch.get("chargingMode")
                     remaining_time = ch.get("remainingTime")
+                    b_load = e.get("battery", {}).get("load", {})
+                    if b_load.get("capacity"):
+                        cap_kwh = b_load.get("capacity") / 1000.0
+                    if b_load.get("residual"):
+                        res_kwh = b_load.get("residual") / 1000.0
+                    health = e.get("battery", {}).get("health", {})
+                    if health.get("resistance"):
+                        health_res = health.get("resistance")
                     if e.get("updatedAt"):
                         updated_at = e.get("updatedAt")
+
+            odometer_km = st.get("odometer", {}).get("mileage")
+            temp_c = st.get("environment", {}).get("air", {}).get("temp")
+            bat_12v = st.get("battery", {}).get("voltage")
+            ignition = st.get("ignition", {}).get("type")
+            precond = st.get("preconditioning", {}).get("airConditioning", {}).get("status")
+            pos = st.get("lastPosition", {}).get("geometry", {}).get("coordinates")
+
             res.append({
                 "id": v_id,
                 "label": label,
+                "vin": vin,
                 "soc": soc,
                 "autonomy": autonomy,
                 "plugged": plugged,
                 "charging": charging_st,
                 "rate": rate,
+                "mode": mode,
                 "remaining_time": remaining_time,
-                "updated_at": updated_at
+                "cap_kwh": cap_kwh,
+                "res_kwh": res_kwh,
+                "health_res": health_res,
+                "odometer_km": odometer_km,
+                "temp_c": temp_c,
+                "bat_12v": bat_12v,
+                "ignition": ignition,
+                "precond": precond,
+                "pos": pos,
+                "updated_at": updated_at,
+                "stale": False
             })
-        if res:
-            CARS_CACHE["data"] = res
+            any_fresh = True
+        except Exception as e:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Corsa {label} Fehler: {e}")
+            if v_id in prev_by_id:
+                old = dict(prev_by_id[v_id])
+                old["stale"] = True
+                res.append(old)
+
+    if res:
+        CARS_CACHE["data"] = res
+        if any_fresh:
             CARS_CACHE["timestamp"] = now
-    except Exception:
-        pass
 
     return CARS_CACHE["data"] if CARS_CACHE["data"] else res
 
@@ -507,7 +690,12 @@ def format_full_status_message(header="📊 *Aktueller Energie- & Ladestatus*", 
         if cars:
             for c in cars:
                 plug = "🔌 Eingesteckt" if c["plugged"] else "⚪ Nicht eingesteckt"
-                lines.append(f"   *{c['label']}:* {c['soc']}% (Restreichweite ~{c['autonomy']} km) | {plug}")
+                ts_info = ""
+                if c.get("updated_at"):
+                    ts_dt = parse_opel_timestamp(c.get("updated_at"))
+                    stale_mark = " ⚠️" if c.get("stale") else ""
+                    ts_info = f" _(Stand {ts_dt.strftime('%H:%M')}{stale_mark})_"
+                lines.append(f"   *{c['label']}:* {c['soc']}% (~{c['autonomy']} km) | {plug}{ts_info}")
                 if c["plugged"] and wb["total_w"] > 50:
                     active_charging_car = c
         else:
@@ -549,28 +737,161 @@ def format_full_status_message(header="📊 *Aktueller Energie- & Ladestatus*", 
 
     return "\n".join(lines)
 
+def format_corsa_details_message(force_refresh=True):
+    """Erstellt eine detaillierte Telegram-Statusmeldung für beide Opel Corsa Electric."""
+    cars = get_corsa_status(force_refresh=force_refresh)
+    now_str = datetime.now().strftime("%H:%M:%S")
+    lines = [f"🚘 *Opel Corsa Electric – Details* _({now_str})_"]
+
+    if not cars:
+        lines.append("\n⚠️ _Keine Fahrzeugdaten von der Opel-API erhalten._")
+        return "\n".join(lines)
+
+    for c in cars:
+        lines.append(f"\n*{c['label']}*")
+        if c.get("vin"):
+            lines.append(f"   • VIN: `{c['vin']}`")
+        if c.get("odometer_km") is not None:
+            km_str = f"{c['odometer_km']:,.1f} km".replace(",", ".")
+            lines.append(f"   • Kilometerstand: *{km_str}*")
+        if c.get("soc") is not None:
+            energy_str = ""
+            if c.get("res_kwh") is not None and c.get("cap_kwh") is not None:
+                energy_str = f" ({c['res_kwh']:.1f} / {c['cap_kwh']:.1f} kWh)"
+            lines.append(f"   • Akkustand (SoC): *{c['soc']}%*{energy_str}")
+        if c.get("health_res") is not None:
+            lines.append(f"   • Akku-Zustand (SOH): *{c['health_res']}%*")
+        if c.get("autonomy") is not None:
+            lines.append(f"   • Restreichweite: *~{c['autonomy']} km*")
+
+        plug_str = "🔌 Eingesteckt" if c.get("plugged") else "⚪ Nicht eingesteckt"
+        lines.append(f"   • Ladekabel: {plug_str}")
+
+        ch_clean = str(c.get("charging") or "").lower()
+        if ch_clean in ["inprogress", "charging"]:
+            ch_txt = "⚡ Lädt"
+            if c.get("rate"):
+                ch_txt += f" ({c['rate']} km/h)"
+            if c.get("mode"):
+                ch_txt += f" [{c['mode']}]"
+        elif ch_clean in ["stopped", "paused"]:
+            ch_txt = "⏸️ Pausiert / Bereit"
+        elif ch_clean in ["complete", "completed"]:
+            ch_txt = "✅ Voll aufgeladen"
+        else:
+            ch_txt = c.get("charging") or "Unbekannt"
+        lines.append(f"   • Ladevorgang: {ch_txt}")
+
+        rem_mins = parse_iso_duration(c.get("remaining_time"))
+        if rem_mins > 0:
+            rh, rm = rem_mins // 60, rem_mins % 60
+            lines.append(f"   • Restladezeit: ⏱️ *{rh}h {rm}m*")
+
+        if c.get("temp_c") is not None:
+            lines.append(f"   • Außentemperatur: 🌡️ *{c['temp_c']:.1f} °C*")
+        if c.get("bat_12v") is not None:
+            lines.append(f"   • 12V-Batterie: *{c['bat_12v']:.0f}%*")
+        if c.get("ignition"):
+            ign_txt = "Ein (StartUp)" if c["ignition"] == "StartUp" else "Aus (Stop)"
+            lines.append(f"   • Zündung: {ign_txt}")
+        if c.get("precond"):
+            ac_txt = "Aktiv" if str(c["precond"]).lower() == "enabled" else "Aus"
+            lines.append(f"   • Klimatisierung: {ac_txt}")
+        pos = c.get("pos")
+        if pos and len(pos) >= 2:
+            lines.append(f"   • Position: `{pos[1]:.5f}, {pos[0]:.5f}`")
+        if c.get("updated_at"):
+            ts_dt = parse_opel_timestamp(c["updated_at"])
+            stale_note = " _(Cache – API Timeout)_" if c.get("stale") else ""
+            lines.append(f"   • Stand Auto: *{ts_dt.strftime('%d.%m. %H:%M:%S Uhr')}*{stale_note}")
+
+    return "\n".join(lines)
+
+def format_deye_details_message():
+    """Erstellt eine detaillierte Telegram-Statusmeldung für den Deye SUN-12K."""
+    d = get_deye_details()
+    now_str = datetime.now().strftime("%H:%M:%S")
+    lines = [f"☀️ *Deye SUN-12K – Details* _({now_str})_"]
+
+    if not d.get("online"):
+        err = str(d.get("error", "nicht erreichbar")).replace("_", " ").replace("*", "").replace("`", "")
+        lines.append(f"\n❌ Wechselrichter nicht erreichbar: {err}")
+        return "\n".join(lines)
+
+    lines.append(f"• Status: *{d['status_text']}*")
+
+    lines.append(f"\n*PV-Leistung:* *{d['pv_total_w']} W*")
+    lines.append(f"   • PV1: *{d['pv1_w']} W* ({d['pv1_v']:.1f} V | {d['pv1_a']:.1f} A)")
+    lines.append(f"   • PV2: *{d['pv2_w']} W* ({d['pv2_v']:.1f} V | {d['pv2_a']:.1f} A)")
+    if d.get("pv3_w", 0) > 0:
+        lines.append(f"   • PV3: *{d['pv3_w']} W*")
+    if d.get("pv4_w", 0) > 0:
+        lines.append(f"   • PV4: *{d['pv4_w']} W*")
+
+    bat_w = d["bat_power_w"]
+    if bat_w > 10:
+        bat_dir = f"Lädt (+{bat_w} W)"
+    elif bat_w < -10:
+        bat_dir = f"Entlädt ({bat_w} W)"
+    else:
+        bat_dir = "Idle (0 W)"
+    lines.append(f"\n*Speicher:* *{d['bat_soc']}%* | {bat_dir}")
+    lines.append(f"   • {d['bat_voltage_v']:.2f} V | {d['bat_current_a']:.2f} A | 🌡️ {d['temp_bat_c']:.1f} °C")
+
+    grid_w = d["grid_w_total"]
+    grid_dir = "Bezug" if grid_w >= 0 else "Einspeisung"
+    lines.append(f"\n*Netz:* *{grid_dir} ({abs(grid_w)} W)* | {d['grid_freq_hz']:.2f} Hz")
+    lines.append(f"   • Leistung: L1 {d['grid_w_l1']} W | L2 {d['grid_w_l2']} W | L3 {d['grid_w_l3']} W")
+    lines.append(f"   • Spannung: {d['grid_v_l1']:.1f} / {d['grid_v_l2']:.1f} / {d['grid_v_l3']:.1f} V")
+
+    lines.append(f"\n*Hauslast:* *{d['load_w_total']} W*")
+    lines.append(f"   • L1 {d['load_w_l1']} W | L2 {d['load_w_l2']} W | L3 {d['load_w_l3']} W")
+
+    lines.append(f"\n*Wechselrichter:* *{d['inv_w_total']} W* _(L1 {d['inv_w_l1']} | L2 {d['inv_w_l2']} | L3 {d['inv_w_l3']} W)_")
+    lines.append(f"   • Temperaturen: DC *{d['temp_dc_c']:.1f} °C* | AC *{d['temp_ac_c']:.1f} °C*")
+
+    lines.append("\n*Tageszähler (Heute):*")
+    lines.append(f"   • PV-Ertrag: *{d['pv_today_kwh']:.1f} kWh*")
+    lines.append(f"   • Hausverbrauch: *{d['load_today_kwh']:.1f} kWh*")
+    lines.append(f"   • Speicher: +{d['bat_charge_today_kwh']:.1f} kWh / -{d['bat_dischg_today_kwh']:.1f} kWh")
+    lines.append(f"   • Netz: Bezug *{d['grid_buy_today_kwh']:.1f} kWh* | Einspeis. *{d['grid_sell_today_kwh']:.1f} kWh*")
+
+    return "\n".join(lines)
+
 def get_inline_keyboard(current_watts=None):
     return {
         "inline_keyboard": [
             [
                 {"text": "⏸️ Pause (0W)", "callback_data": "set_0"},
                 {"text": "⚡ 4.1 kW", "callback_data": "set_4100"},
-                {"text": "⚡ 7.4 kW", "callback_data": "set_7400"},
-                {"text": "⚡ 11 kW", "callback_data": "set_11000"}
+                {"text": "⚡ 5 kW", "callback_data": "set_5000"},
+                {"text": "⚡ 7.4 kW", "callback_data": "set_7400"}
             ],
             [
                 {"text": "➖ 1 kW", "callback_data": "step_down"},
                 {"text": "➕ 1 kW", "callback_data": "step_up"},
                 {"text": "📊 Status", "callback_data": "status"}
+            ],
+            [
+                {"text": "🚘 Corsa", "callback_data": "corsa"},
+                {"text": "☀️ Deye", "callback_data": "deye"}
             ]
         ]
     }
 
 def async_reply_status():
     wb = get_wallbox_telemetry()
-    cur_w = wb.get("limit_w", 11000)
+    cur_w = wb.get("limit_w", 5000)
     msg = format_full_status_message("📊 *Aktualisierter Status*", force_car_refresh=True)
     send_telegram(msg, reply_markup=get_inline_keyboard(cur_w))
+
+def async_reply_corsa():
+    msg = format_corsa_details_message(force_refresh=True)
+    send_telegram(msg, reply_markup=get_inline_keyboard())
+
+def async_reply_deye():
+    msg = format_deye_details_message()
+    send_telegram(msg, reply_markup=get_inline_keyboard())
 
 
 def set_wallbox_charge_power(watts):
@@ -659,9 +980,17 @@ def handle_telegram_updates():
                             answer_callback(cb_id, "Werte werden aktualisiert...")
                             threading.Thread(target=async_reply_status, daemon=True).start()
 
+                        elif data == "corsa":
+                            answer_callback(cb_id, "Corsa-Details werden abgerufen...")
+                            threading.Thread(target=async_reply_corsa, daemon=True).start()
+
+                        elif data == "deye":
+                            answer_callback(cb_id, "Deye-Details werden abgerufen...")
+                            threading.Thread(target=async_reply_deye, daemon=True).start()
+
                         elif data == "start":
-                            answer_callback(cb_id, "Setze auf 11 kW...")
-                            threading.Thread(target=async_execute_set, args=(11000, user), daemon=True).start()
+                            answer_callback(cb_id, "Setze auf 5 kW...")
+                            threading.Thread(target=async_execute_set, args=(5000, user), daemon=True).start()
 
                         elif data == "pause":
                             answer_callback(cb_id, "Pausiere Ladung...")
@@ -689,16 +1018,26 @@ def handle_telegram_updates():
                         lower_text = text.lower()
                         user = msg.get("from", {}).get("first_name", "Jemand")
 
-                        if lower_text in ["/start", "/help", "hilfe"]:
+                        cmd = lower_text.split()[0].split("@")[0] if lower_text else ""
+
+                        if cmd in ["/start", "/help", "hilfe"]:
                             help_msg = (
                                 "⚡ *Wallbox & Solar Watcher Hilfe*\n\n"
                                 "Folgende Befehle stehen zur Verfügung:\n"
                                 "• `/status` - Aktueller Status & Ladeübersicht\n"
-                                "• `/set <kW>` - Ladeleistung einstellen (z.B. `/set 7.5` oder `/set 11`)\n"
+                                "• `/corsa` - Ausführliche Opel Corsa-e Details\n"
+                                "• `/deye` - Ausführliche Deye SUN-12K Details\n"
+                                "• `/set <kW>` - Ladeleistung einstellen (z.B. `/set 5` oder `/set 7.4`)\n"
                                 "• `/set 0` - Ladevorgang pausieren (0 W)\n\n"
                                 "Oder nutze direkt die Buttons unter jeder Meldung!"
                             )
                             send_telegram(help_msg, reply_markup=get_inline_keyboard())
+
+                        elif cmd in ["/corsa", "corsa"]:
+                            threading.Thread(target=async_reply_corsa, daemon=True).start()
+
+                        elif cmd in ["/deye", "deye"]:
+                            threading.Thread(target=async_reply_deye, daemon=True).start()
 
                         elif lower_text.startswith("/set") or lower_text.startswith("set"):
                             parsed = parse_set_power(text)
@@ -706,8 +1045,8 @@ def handle_telegram_updates():
                                 send_telegram(
                                     "ℹ️ *Benutzung von /set:*\n"
                                     "Gib die gewünschte Ladeleistung an, z.B.:\n"
-                                    "• `/set 11` (11 kW)\n"
-                                    "• `/set 7.5` (7.5 kW)\n"
+                                    "• `/set 7.4` (7.4 kW)\n"
+                                    "• `/set 5` (5 kW)\n"
                                     "• `/set 4.1` (4.1 kW / 6A)\n"
                                     "• `/set 0` (Pause)",
                                     reply_markup=get_inline_keyboard()
@@ -715,9 +1054,9 @@ def handle_telegram_updates():
                             elif parsed is not None:
                                 threading.Thread(target=async_execute_set, args=(parsed, user), daemon=True).start()
                             else:
-                                send_telegram("⚠️ Ungültiger Wert für `/set`. Beispiel: `/set 8` oder `/set 7.5`")
+                                send_telegram("⚠️ Ungültiger Wert für `/set`. Beispiel: `/set 5` oder `/set 7.4`")
 
-                        elif lower_text in ["/status", "status", "ladung", "solar", "strom", "wetter"]:
+                        elif cmd in ["/status", "status", "ladung", "solar", "strom", "wetter"]:
                             threading.Thread(target=async_reply_status, daemon=True).start()
 
         except Exception:

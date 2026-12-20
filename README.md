@@ -1,6 +1,6 @@
 # ⚡ Deye Wallbox & Inverter Watcher Suite
 
-[![Release](https://img.shields.io/badge/release-v1.4-blue.svg)](https://github.com/juergen874/wallbox-watcher/releases)
+[![Release](https://img.shields.io/badge/release-v1.5-blue.svg)](https://github.com/juergen874/wallbox-watcher/releases)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-green.svg)](https://www.python.org/)
 [![Platform Termux/Linux](https://img.shields.io/badge/platform-Termux%20%7C%20Linux-orange.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -24,18 +24,22 @@ Eine modulare Python-Suite zur Überwachung, Regelung und Fernsteuerung von:
   - **$\ge$ 85% Speicher:** Automatische Empfehlung zum Starten des Ladens, um reichlich PV-Überschuss direkt ins Auto zu laden.
 - 🌤️ **Sonnenschein-Vorhersage (Zellertal):**  
   Tägliche Abfrage der erwarteten Sonnenstunden der nächsten 3 Tage über die Open-Meteo-API.
-- 🔘 **Direkte Hardware-Steuerung via Telegram (max. 11 kW):**  
+- 🔘 **Direkte Hardware-Steuerung via Telegram:**  
   Echte Leistungsregelung der Wallbox über Modbus TCP (Port 8899, Slave 3, Register 18):
   - `[ ⏸️ Pause (0W) ]`: Setzt Ladelimit sofort auf `0 W` (stoppt Stromabgabe).
-  - Stufen-Buttons: Schnellauswahl für `4.1 kW`, `7.4 kW` und `11 kW` (maximales Limit).
-  - Schrittweise Regelung: `[ ➖ 1 kW ]` und `[ ➕ 1 kW ]` sowie `/set <Watt>` zur feinen Anpassung.
-  - `[ 📊 Status ]`: Fragt Wallbox, Inverter, Fahrzeug und Wetter live ab.
+  - Stufen-Buttons: Schnellauswahl für `4.1 kW`, `5 kW` und `7.4 kW` (kein `11 kW`-Button mehr; über `/set <kW>` weiterhin bis 11 kW einstellbar).
+  - Schrittweise Regelung: `[ ➖ 1 kW ]` und `[ ➕ 1 kW ]` sowie `/set <kW>` zur feinen Anpassung.
+  - `[ 📊 Status ]` / `/status`: Fragt Wallbox, Inverter, Fahrzeug (inkl. Opel-Zeitstempel `Stand HH:MM`) und Wetter ab.
+  - `[ 🚘 Corsa ]` / `/corsa`: Ausführliche Opel-Corsa-Electric-Details (VIN, km-Stand, SoC + kWh, SOH, Restreichweite, Ladekabel/Ladevorgang/Restladezeit, Außentemp., 12V-Batterie, Zündung, Klimatisierung, GPS-Position und Zeitstempel des Autos).
+  - `[ ☀️ Deye ]` / `/deye`: Ausführliche Deye SUN-12K Live-Details über alle 4 Modbus-Registerblöcke (Betriebsstatus, PV1/PV2 W/V/A, Speicher SoC/W/V/A/Temp, Netz L1–L3 W/V & Hz, Hauslast L1–L3, Wechselrichter L1–L3 & DC-/AC-Temp, Tageszähler Heute).
 - 🔒 **Kein ungewolltes Auto-Resume (Dauerhafte Leistungswahl):**  
   Die gewählte Ladeleistung bzw. Pause bleibt auch beim Ausstecken des Ladekabels exakt so eingestellt, wie vom Nutzer gewünscht. Es erfolgt kein eigenmächtiges Zurücksetzen oder automatisches Hochregeln.
 - 🛡️ **Verbindungs- und API-Schutz:**  
   - Asynchrone Button-Quittierung (verhindert das Einfrieren der Telegram-App).
   - Automatischer Retry-Mechanismus und Socket-Bereinigung (`disconnect()`) für den Deye-Modbus-Port 8899.
-  - 90-Sekunden In-Memory-Cache für Fahrzeugdaten zur Vermeidung von Opel-API-Drosselungen.
+  - Schnelles Opel-API-Timeout (`6 s`) mit bis zu **2 Retries**, **`vehicle_id`-Cache** (spart unnötige `/vehicles`-Abfragen) und **getrenntes Fehler-Handling pro Fahrzeug**, sodass ein API-Hänger bei einem Fahrzeug das andere nicht blockiert.
+  - Fehler-Logging für Telegram-API und Corsa-Abrufe im Daemon-Log.
+  - 5-Minuten In-Memory-Cache für Fahrzeugdaten zur Vermeidung von Opel-API-Drosselungen.
 
 ---
 
@@ -152,18 +156,22 @@ A modular Python automation and monitoring suite for:
   - **$\ge$ 85% Storage:** Advisory alert recommending EV charging to consume solar surplus.
 - 🌤️ **Solar Forecast (Zellertal):**  
   Daily sunshine hours forecast for the upcoming 3 days via the Open-Meteo API.
-- 🔘 **Direct Hardware Control via Telegram (max. 11 kW):**  
+- 🔘 **Direct Hardware Control via Telegram:**  
   Real-time power limit control via Modbus TCP (Port 8899, Slave 3, Register 18):
   - `[ ⏸️ Pause (0W) ]`: Immediately sets charge limit to `0 W` (suspends charging).
-  - Quick power buttons: Preset buttons for `4.1 kW`, `7.4 kW`, and `11 kW` (maximum ceiling).
-  - Fine adjustment: `[ ➖ 1 kW ]`, `[ ➕ 1 kW ]`, and `/set <Watts>` command.
-  - `[ 📊 Status ]`: Live refresh of Wallbox, Inverter, Vehicle, and Weather.
+  - Quick power buttons: Preset buttons for `4.1 kW`, `5 kW`, and `7.4 kW` (`11 kW` button removed; `/set <kW>` still supports up to 11 kW).
+  - Fine adjustment: `[ ➖ 1 kW ]`, `[ ➕ 1 kW ]`, and `/set <kW>` command.
+  - `[ 📊 Status ]` / `/status`: Live refresh of Wallbox, Inverter, Vehicle (including Opel `Stand HH:MM` timestamp), and Weather.
+  - `[ 🚘 Corsa ]` / `/corsa`: Detailed Opel Corsa Electric telemetry (VIN, odometer, SoC + kWh, SOH, range, plug/charging status/remaining time, ambient temp, 12V battery, ignition, preconditioning, GPS coordinates, and vehicle timestamp).
+  - `[ ☀️ Deye ]` / `/deye`: Detailed Deye SUN-12K live view across all 4 Modbus register blocks (status, PV1/PV2 W/V/A, battery SoC/W/V/A/temp, grid L1–L3 W/V & Hz, load L1–L3, inverter L1–L3 & DC/AC temps, and daily energy totals).
 - 🔒 **Persistent Power Settings (No Auto-Resume):**  
   The selected charging limit or pause state remains persistent even when unplugging the vehicle cable. No unexpected automatic resumption or resetting to full power occurs.
 - 🛡️ **Network & API Resilience:**  
   - Instant asynchronous callback acknowledgement for Telegram buttons.
   - Automatic retry and socket cleanup (`disconnect()`) for the Deye Modbus port 8899.
-  - 90-second in-memory cache for vehicle data to prevent Stellantis API throttling.
+  - Fast Opel API timeout (`6 s`) with up to **2 retries**, **`vehicle_id` caching** (avoids redundant `/vehicles` calls), and **per-vehicle error isolation** so a timeout on one vehicle does not block the other.
+  - Error logging for Telegram API and Corsa fetches in the daemon log.
+  - 5-minute in-memory cache for vehicle data to prevent Stellantis API throttling.
 
 ---
 

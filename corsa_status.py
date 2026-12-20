@@ -149,7 +149,7 @@ def refresh_access_token(refresh_token):
         OPEL_CONFIG["token_url"],
         data=post_data,
         headers=get_basic_auth_header(),
-        timeout=15
+        timeout=8
     )
     res.raise_for_status()
     new_tokens = res.json()
@@ -171,46 +171,61 @@ def get_valid_token(allow_interactive=False):
     saved_at = tokens.get("saved_at", 0)
     expires_in = tokens.get("expires_in", 3600)
     if time.time() - saved_at > (expires_in - 300):
-        try:
-            tokens = refresh_access_token(tokens["refresh_token"])
-        except Exception as e:
-            print(f"⚠️ Token-Erneuerung fehlgeschlagen ({e})")
+        refresh_tok = tokens.get("refresh_token")
+        if not refresh_tok:
+            print("⚠️ Token-Erneuerung nicht möglich (kein refresh_token gespeichert)")
             if allow_interactive:
                 tokens = perform_login()
             else:
-                # Behalte den alten Token als Notnagel oder None
-                return tokens.get("access_token")
+                return None
+        else:
+            try:
+                tokens = refresh_access_token(refresh_tok)
+            except Exception as e:
+                print(f"⚠️ Token-Erneuerung fehlgeschlagen ({e})")
+                if allow_interactive:
+                    tokens = perform_login()
+                else:
+                    return None
 
     return tokens.get("access_token")
 
 
-def fetch_vehicles(access_token):
+def _api_get_json(url, access_token, timeout=6, retries=2):
     headers = {
         "Authorization": f"Bearer {access_token}",
         "x-introspect-realm": "clientsB2COpel",
         "User-Agent": "Mozilla/5.0 (Linux; Android 11; Mobile)",
         "Accept": "application/hal+json",
     }
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            res = requests.get(url, headers=headers, timeout=timeout)
+            if res.status_code == 401:
+                return None
+            res.raise_for_status()
+            return res.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(0.3)
+    if last_err:
+        raise last_err
+    return None
+
+
+def fetch_vehicles(access_token, timeout=6, retries=2):
     url = f"{OPEL_CONFIG['api_base']}/vehicles?client_id={OPEL_CONFIG['client_id']}"
-    res = requests.get(url, headers=headers, timeout=15)
-    if res.status_code == 401:
+    data = _api_get_json(url, access_token, timeout=timeout, retries=retries)
+    if data is None:
         return None
-    res.raise_for_status()
-    data = res.json()
     return data.get("_embedded", {}).get("vehicles", [])
 
 
-def fetch_vehicle_status(vehicle_id, access_token):
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "x-introspect-realm": "clientsB2COpel",
-        "User-Agent": "Mozilla/5.0 (Linux; Android 11; Mobile)",
-        "Accept": "application/hal+json",
-    }
+def fetch_vehicle_status(vehicle_id, access_token, timeout=6, retries=2):
     url = f"{OPEL_CONFIG['api_base']}/vehicles/{vehicle_id}/status?client_id={OPEL_CONFIG['client_id']}"
-    res = requests.get(url, headers=headers, timeout=15)
-    res.raise_for_status()
-    return res.json()
+    return _api_get_json(url, access_token, timeout=timeout, retries=retries) or {}
 
 
 def display_status():
